@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 sugarsweetrobotics(LICENSE)
+# Spans for the 屋台 web framework (suru-lang/web): a SERVER span for each request, named after the route.
+# Write `「OTel/屋台計測」 を 読み込む` in your file and use the names with the `屋台計測内の` prefix, like `屋台計測内の屋台計測付けする`.
+#
+# - `8080 を （計 で 道群 を 屋台計測内の屋台計測付けする） で 屋台開店する`: every route gets a SERVER span named like 「GET /品/:番号」 with http.route.
+#   It can be put together with other wrappers: `（計 で （道群 を 記録中継すること で 中継付けする） を 屋台計測内の屋台計測付けする）`.
+# - `計 から 「…」 を c に f で 屋台計測内の屋台子区間実行する`: a child span of the server span, inside a handler.
+# - `道群 を （計 で 屋台計測内の屋台計測中継すること） で 中継付けする`: as a wrapper for `中継付けする` (the span is named only after the method, because a wrapper does not know the route).
+#
+# The attributes are the same as `HTTP計測する` of 「OTel/HTTP計測」. A request that matches no route is not measured.
+# 「OTel」「屋台」「HTTP」は型の名前に使う
+「OTel」 を 読み込んで 使う  # 点検しない: 未使用の読み込み
+「HTTP計測」 を 読み込む
+「屋台」 を 読み込む  # 点検しない: 未使用の読み込み
+「HTTP」 を 読み込む  # 点検しない: 未使用の読み込み
+
+# The routes with every handler measured in a SERVER span named 「方法 道の型」 (like 「GET /品/:番号」).
+計測器 で 屋台内の道筋 の リスト を 屋台計測付けする は 屋台内の道筋 の リスト
+計 で 道群 を 屋台計測付けする とは 道群 の それぞれ を 計 で 道筋計測する
+
+# One route with its handler measured.
+計測器 で 屋台内の道筋 を 道筋計測する は 屋台内の道筋
+計 で r を 道筋計測する とは 道処理 は （c を 受け取って （計 で r を c に 道筋計測実行する） を 返すこと） の r
+
+計測器 で 屋台内の道筋 を 屋台内の文脈 に 道筋計測実行する は HTTP内の応答 の 動作
+計 で r を c に 道筋計測実行する とは 計 で （c の 元要求） を （r の 道型） に （要 を 受け取って （r の 道処理） を （元要求 は 要 の c） に 適用する を 返すこと） から HTTP計測内の道型付計測する
+
+# A wrapper for `中継付けする`: the handler runs in a SERVER span named after the method.
+計測器 で （屋台内の文脈 を 受け取って HTTP内の応答 の 動作 を 返すこと） を 屋台計測中継する は （屋台内の文脈 を 受け取って HTTP内の応答 の 動作 を 返すこと）
+計 で 処理 を 屋台計測中継する とは （c を 受け取って （計 で 処理 を c に 中継計測実行する） を 返すこと）
+
+計測器 で （屋台内の文脈 を 受け取って HTTP内の応答 の 動作 を 返すこと） を 屋台内の文脈 に 中継計測実行する は HTTP内の応答 の 動作
+計 で 処理 を c に 中継計測実行する とは 計 で （c の 元要求） を 「」 に （要 を 受け取って 処理 を （元要求 は 要 の c） に 適用する を 返すこと） から HTTP計測内の道型付計測する
+
+# Runs the action that f gives for a child span (kind INTERNAL) of the server span of the request in 文脈 c.
+計測器 から 文字列 を 屋台内の文脈 に （区間 を 受け取って 甲 の 動作 を 返すこと） で 屋台子区間実行する は 甲 の 動作
+計 から 名 を c に f で 屋台子区間実行する とは 計 から 名 を （c の 元要求） に f で HTTP計測内の要求子区間実行する
+
+# --- このファイルの中だけで使うもの ---
+
+道筋計測する と 道筋計測実行する と 中継計測実行する は 非公開とする

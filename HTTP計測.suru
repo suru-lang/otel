@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 sugarsweetrobotics(LICENSE)
+# Spans for the HTTP server and client of suru-lang/http, with the attributes of the OpenTelemetry semantic conventions for HTTP.
+# Write `「OTel/HTTP計測」 を 読み込む` in your file and use the names with the `HTTP計測内の` prefix, like `HTTP計測内のHTTP計測する`.
+#
+# - `8080 を （計 で 案内すること を HTTP計測内のHTTP計測すること） で HTTP内の動作待受する`: a SERVER span for each request.
+#   The span continues the trace of the `traceparent` header of the request. Inside `案内する`, the request has the traceparent of the server span,
+#   so `計 から 「…」 を 要 に f で HTTP計測内の要求子区間実行する` makes a child span of it.
+# - `区 で 要求 を HTTP計測内の計測送付する`: sends a request of 「HTTP/クライアント」 in a CLIENT span (a child of 区) and adds the traceparent header.
+#   `区 で url を 計測取得する` and `区 で url に 本文 を 計測投稿する` are the same for GET and POST.
+#
+# Attributes: http.request.method, url.path (server), url.full (client), url.scheme, server.address, server.port, user_agent.original (server),
+# network.protocol.version and http.response.status_code. The query (after ?), headers other than User-Agent and bodies are not recorded,
+# because they can hold personal data, account numbers or keys.
+# A server span is ERROR for a status of 500 or more, a client span for 400 or more (error.type is the status code).
+「OTel」 を 読み込んで 使う
+「標準」 を 読み込んで 使う
+「HTTP」 を 読み込む
+「HTTP/クライアント」 を 読み込む
+
+# --- 共通 ---
+
+# The methods that are written as they are; others become 「_OTHER」 (with http.request.method_original).
+HTTP既知方法 とは 「GET」 と 「HEAD」 と 「POST」 と 「PUT」 と 「DELETE」 と 「CONNECT」 と 「OPTIONS」 と 「TRACE」 と 「PATCH」 と 「QUERY」
+
+# The method as it is written in the span name and http.request.method.
+文字列 を 方法名にする は 文字列
+m を 方法名にする とは もし HTTP既知方法 が m を 含有である ならば m そうでなければ 「_OTHER」
+例えば （「GET」 を 方法名にする） は 「GET」 です
+例えば （「get」 を 方法名にする） は 「_OTHER」 です
+
+# http.request.method (and http.request.method_original when it is not a known method).
+文字列 を 方法属性群にする は 属性 の リスト
+m を 方法属性群にする とは もし 名 = m ならば （「http.request.method」 と 名 を 属性にする） だけ そうでなければ （「http.request.method」 と 名 を 属性にする） と （「http.request.method_original」 と m を 属性にする）
+ただし 名 とは m を 方法名にする
+
+# 道の ? と # から前
+文字列 を 問い除去する は 文字列
+道 を 問い除去する とは （（道 を 「?」 で 分割する） の 先頭 を 「#」 で 分割する） の 先頭
+例えば （「/a/b?c=1」 を 問い除去する） は 「/a/b」 です
+
+# 「例.jp:8080」→ 主機と口番(口番がなければ 既定)
+文字列 を 数 で 主部分解する は 属性 の リスト
+主部 を 既定 で 主部分解する とは もし 主機 = 「」 ならば 空 そうでなければ （「server.address」 と 主機 を 属性にする） と （「server.port」 と 口 を 属性にする）
+ただし 角 とは 主部 が 「[」 で 先頭一致である
+ただし 角部 とは （主部 から 1 を 先頭削除する） を 「]」 で 分割する
+ただし 主機 とは もし 角 ならば 角部 の 先頭 そうでなければ （主部 を 「:」 で 分割する） の 先頭
+ただし 角口 とは もし 角部 の 最後 が 「:」 で 先頭一致である ならば 角部 の 最後 から 1 を 先頭削除する そうでなければ 「」
+ただし 部分 とは 主部 を 「:」 で 分割する
+ただし 口文 とは もし 角 ならば 角口 そうでなければ もし 部分 の 長さ >= 2 ならば 部分 の 最後 そうでなければ 「」
+ただし 口 とは もし 口文 = 「」 ならば 既定 そうでなければ 口文 を 既定 で 口数読取する
+例えば （「例.jp:8080」 を 80 で 主部分解する） は （「server.address」 と 「例.jp」 を 属性にする） と （「server.port」 と 8080 を 属性にする） です
+例えば （「[::1]」 を 80 で 主部分解する） は （「server.address」 と 「::1」 を 属性にする） と （「server.port」 と 80 を 属性にする） です
+
+文字列 を 数 で 口数読取する は 数
+s を 既定 で 口数読取する とは もし r が v の 成功 ならば v そうでなければ 既定
+ただし r とは s を 数値確認する
+
+# --- サーバー ---
+
+# The span context in the traceparent header of the request (無 when there is none or it cannot be read).
+HTTP内の要求 を 要求文脈にする は 区間文脈 の 有無
+要 を 要求文脈にする とは 要 から 「traceparent」 を HTTP内の見出し値にして 追跡親読取する
+
+# The request with its traceparent header replaced by the one of 区 (so the handler can make child spans).
+区間 で HTTP内の要求 を 追跡親差替する は HTTP内の要求
+区 で 要 を 追跡親差替する とは 見出し は （（「traceparent」 と （区 を 追跡親見出しにする）） を （要 の 見出し から （p を 受け取って p の 先頭 ≠ 「traceparent」 を 返すこと） で 選別する） に 挿入する） の 要
+
+# The attributes of a server span that are known before the answer.
+HTTP内の要求 を サーバー属性群にする は 属性 の リスト
+要 を サーバー属性群にする とは （要 の 方法 を 方法属性群にする） + 基本 + （主部 を 80 で 主部分解する） + 案内者
+ただし 基本 とは （「url.path」 と （要 の 道 を 問い除去する） を 属性にする） と （「url.scheme」 と 「http」 を 属性にする） と （「network.protocol.version」 と 「1.1」 を 属性にする）
+ただし 主部 とは 要 から 「host」 を HTTP内の見出し値にする
+ただし 案内者値 とは 要 から 「user-agent」 を HTTP内の見出し値にする
+ただし 案内者 とは もし 案内者値 = 「」 ならば 空 そうでなければ （「user_agent.original」 と 案内者値 を 属性にする） だけ
+
+# Answers the request with 処理 in a SERVER span (an action). Use it as `（計 で 案内すること を HTTP計測すること）` where a function of a request is wanted.
+# The span is named after the method (like 「GET」), and continues the trace of the traceparent header.
+計測器 で （HTTP内の要求 を 受け取って HTTP内の応答 の 動作 を 返すこと） を HTTP内の要求 に HTTP計測する は HTTP内の応答 の 動作
+計 で 処理 を 要 に HTTP計測する とは 計 で 要 を 「」 に 処理 から 道型付計測する
+
+# The same as `HTTP計測する` with the route of the request (like 「/品/:番号」, or 「」 when there is none).
+# The span is named 「GET /品/:番号」 and gets http.route. Used by 「OTel/屋台計測」.
+計測器 で HTTP内の要求 を 文字列 に （HTTP内の要求 を 受け取って HTTP内の応答 の 動作 を 返すこと） から 道型付計測する は HTTP内の応答 の 動作
+計 で 要 を 道型 に 処理 から 道型付計測する とは 以下の手順です
+  区 とは 計 から 名 を サーバー区間種類 で （要 を 要求文脈にする） に 区間開始した 結果
+  区 に （（要 を サーバー属性群にする） + 道属性） を 属性群設定する
+  区 を （x を 受け取って （x で 要 を 処理 に サーバー応答実行する） を 返すこと） で 区間完遂する
+  以上です
+ただし 方 とは 要 の 方法 を 方法名にする
+ただし 名 とは もし 道型 = 「」 ならば 方 そうでなければ 方 + 「 」 + 道型
+ただし 道属性 とは もし 道型 = 「」 ならば 空 そうでなければ （「http.route」 と 道型 を 属性にする） だけ
+
+区間 で HTTP内の要求 を （HTTP内の要求 を 受け取って HTTP内の応答 の 動作 を 返すこと） に サーバー応答実行する は HTTP内の応答 の 動作
+区 で 要 を 処理 に サーバー応答実行する とは 以下の手順です
+  r とは 処理 を （区 で 要 を 追跡親差替する） に 適用した 結果
+  区 に （r の 状態） を 500 で 応答状態記録する
+  r を 結果にする
+  以上です
+
+# http.response.status_code、境 以上なら ERROR と error.type
+区間 に 数 を 数 で 応答状態記録する は 数 の 動作
+区 に 状態 を 境 で 応答状態記録する とは 以下の手順です
+  区 に 「http.response.status_code」 と 状態 を 属性設定する
+  もし 状態 >= 境 ならば 区 に 状態 を 誤り状態設定する そうでなければ 0 を 結果にする
+  以上です
+
+区間 に 数 を 誤り状態設定する は 数 の 動作
+区 に 状態 を 誤り状態設定する とは 以下の手順です
+  区 に 「error.type」 と （状態 を 文字列化する） を 属性設定する
+  区 に 「」 を 誤り設定する
+  以上です
+
+# Runs the action that f gives for a child span (kind INTERNAL) of the server span of the request (or a new trace when it has no traceparent).
+計測器 から 文字列 を HTTP内の要求 に （区間 を 受け取って 甲 の 動作 を 返すこと） で 要求子区間実行する は 甲 の 動作
+計 から 名 を 要 に f で 要求子区間実行する とは 計 から 名 を （要 を 要求文脈にする） に f で 継続区間実行する
+
+# --- クライアント ---
+
+# The attributes of a client span for the URL: url.full (without the user, the query and the fragment), url.scheme, server.address and server.port.
+文字列 を クライアント属性群にする は 属性 の リスト
+url を クライアント属性群にする とは もし 正しい ならば 前半 + （主部 を 既定口 で 主部分解する） そうでなければ （「url.full」 と （url を 問い除去する） を 属性にする） だけ
+ただし 前半 とは （「url.full」 と 全体 を 属性にする） と （「url.scheme」 と 方式 を 属性にする）
+ただし 暗号 とは url が 「https://」 で 先頭一致である
+ただし 正しい とは 暗号 または url が 「http://」 で 先頭一致である
+ただし 方式 とは もし 暗号 ならば 「https」 そうでなければ 「http」
+ただし 既定口 とは もし 暗号 ならば 443 そうでなければ 80
+ただし 本体 とは url から （方式 の 長さ + 3） を 先頭削除する
+ただし 権限 とは （（本体 を 「/」 で 分割する） の 先頭 を 「?」 で 分割する） の 先頭 を 「#」 で 分割する
+ただし 主部 とは （権限 の 先頭 を 「@」 で 分割する） の 最後
+ただし 道 とは 本体 から （権限 の 先頭 の 長さ） を 先頭削除して 問い除去する
+ただし 全体 とは 方式 + 「://」 + 主部 + （もし 道 = 「」 ならば 「/」 そうでなければ 道）
+例えば （「https://利用者:鍵@例.jp/a?b=1」 を クライアント属性群にする） は （「url.full」 と 「https://例.jp/a」 を 属性にする） と （「url.scheme」 と 「https」 を 属性にする） と （「server.address」 と 「例.jp」 を 属性にする） と （「server.port」 と 443 を 属性にする） です
+
+# Sends the request in a CLIENT span, a child of 区 (an action). The request gets the traceparent header of the new span.
+区間 で クライアント内の要求 を 計測送付する は クライアント内の応答 の 動作
+区 で 要 を 計測送付する とは 以下の手順です
+  子 とは （区 の 区計測器） から 方 を クライアント区間種類 で （（区 を 区間文脈にする） の 有） に 区間開始した 結果
+  子 に （（要 の 方法 を 方法属性群にする） + （要 の 宛先 を クライアント属性群にする） + 版属性） を 属性群設定する
+  子 を （x を 受け取って （x で 要 を クライアント送付実行する） を 返すこと） で 区間完遂する
+  以上です
+ただし 方 とは 要 の 方法 を 方法名にする
+ただし 版属性 とは （「network.protocol.version」 と 「1.1」 を 属性にする） だけ
+
+区間 で クライアント内の要求 を クライアント送付実行する は クライアント内の応答 の 動作
+区 で 要 を クライアント送付実行する とは 以下の手順です
+  r とは （区 で 要 を 送出追跡親付けする） を クライアント内の送付した 結果
+  区 に （r の 状態） を 400 で 応答状態記録する
+  r を 結果にする
+  以上です
+
+# The request with the traceparent header of 区 (a header of that name already there is replaced).
+区間 で クライアント内の要求 を 送出追跡親付けする は クライアント内の要求
+区 で 要 を 送出追跡親付けする とは 除いた に 「traceparent」 と （区 を 追跡親見出しにする） を クライアント内の見出し追加する
+ただし 除いた とは 見出し は （要 の 見出し から （p を 受け取って （p の 先頭 を 小文字にする） ≠ 「traceparent」 を 返すこと） で 選別する） の 要
+
+# GETs the URL in a CLIENT span, a child of 区 (an action).
+区間 で 文字列 を 計測取得する は クライアント内の応答 の 動作
+区 で url を 計測取得する とは 区 で （「GET」 で url を クライアント内の要求にする） を 計測送付する
+
+# POSTs 本文 (a JSON string) to the URL in a CLIENT span, a child of 区 (an action).
+区間 で 文字列 に 文字列 を 計測投稿する は クライアント内の応答 の 動作
+区 で url に 本文 を 計測投稿する とは 区 で （型付 に 本文 を クライアント内の本文設定する） を 計測送付する
+ただし 型付 とは （「POST」 で url を クライアント内の要求にする） に 「Content-Type」 と 「application/json」 を クライアント内の見出し追加する
+
+# --- このファイルの中だけで使うもの ---
+
+問い除去する と 主部分解する と 口数読取する と サーバー応答実行する と 応答状態記録する と 誤り状態設定する と クライアント送付実行する は 非公開とする
