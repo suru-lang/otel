@@ -1,0 +1,4 @@
+名前 とは 「OTel」
+版 とは 「0.1.0」
+# 屋台 0.2.0 は 雛形 0.2.0 を使うが、する 0.15.0 では 雛形 0.3.0 が要る(【JSON十進】)
+依存 とは 「github.com/suru-lang/http@0.11.0」 と 「github.com/suru-lang/web@0.2.0」 と 「github.com/suru-lang/template@0.3.0」

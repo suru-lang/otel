@@ -1,0 +1,14 @@
+# CI で使う OpenTelemetry Collector の設定です(OTLP/HTTP で受けて、区間を詳しくログに書きます)
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug:
+    verbosity: detailed
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug]

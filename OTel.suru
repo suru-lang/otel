@@ -1,0 +1,596 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 sugarsweetrobotics(LICENSE)
+# OpenTelemetry tracing for Suru: spans, W3C trace context and sending to a collector with OTLP/HTTP (JSON).
+# Add it with `kumu 追加 github.com/suru-lang/otel`, write `「OTel」 を 読み込んで 使う` in your file (or `「OTel」 を 読み込む` and the `OTel内の` prefix).
+#
+# - `「注文」 を 計測器作成する`: a tracer for the service 「注文」 (an action). It reads the OTEL_… environment variables and starts a thread that sends the spans in batches.
+# - `計 から 「在庫を確かめる」 を f で 区間実行する`: runs the action `f` gives for the new span (f takes a `区間`), and ends the span afterwards.
+# - `区 から 「子」 を f で 子区間実行する`: the same for a child span of 区.
+# - `区 に 「注文.番号」 と 42 を 属性設定する`, `区 に 「…」 を 出来事追加する`, `区 に 「…」 を 誤り設定する`: add to the span while it runs.
+# - `計 を 計測終了する`: sends the spans left and stops the thread. Call it before the program ends.
+#
+# A runtime error in the action is recorded on the span (an 「exception」 event and the status ERROR) and raised again.
+# Spans are passed to other programs with the W3C `traceparent` header: `区 を 追跡親見出しにする` and `文字列 を 追跡親読取する`.
+# The HTTP server and client are measured by 「OTel/HTTP計測」 and the 屋台 web framework by 「OTel/屋台計測」.
+「標準」 を 読み込んで 使う
+「JSON」 を 読み込んで 使う
+「十進」 を 読み込んで 使う
+「スレッド」 を 読み込んで 使う
+外部の「c」 を 読み込む
+「環境」 を 読み込む
+「乱数」 を 読み込む
+「ハッシュ」 を 読み込む
+「時間」 を 読み込む
+「HTTP/クライアント」 を 読み込む
+
+# --- 型 ---
+
+# Where a span is in a trace: the trace ID (32 lowercase hex digits), the span ID (16 hex digits) and whether the trace is sampled (recorded).
+区間文脈 とは 追跡番号 は 文字列 で 区間番号 は 文字列 で 標本 は 真偽 の 組
+
+# One attribute: a key and its OTLP value (a JSON object like {"stringValue": "a"}). Make it with `属性にする`.
+属性 とは 属性鍵 は 文字列 で 属性値 は JSON の 組
+
+# An event in a span: a name, the time (nanoseconds since 1970) and attributes.
+出来事 とは 出来事名 は 文字列 で 出来事時刻 は 数 で 出来事属性 は （属性 の リスト） の 組
+
+# What changes while a span runs (kept in a box): attributes, events, the status (0 unset, 1 OK, 2 ERROR) and its message.
+区間中身 とは 属性群 は （属性 の リスト） で 出来事群 は （出来事 の リスト） で 状態 は 数 で 状態文 は 文字列 の 組
+
+# A finished span, as it is sent.
+区間記録 とは 記録文脈 は 区間文脈 で 記録親 は 文字列 で 記録名 は 文字列 で 記録種類 は 数 で 記録開始 は 数 で 記録終了 は 数
+    で 記録属性 は （属性 の リスト） で 記録出来事 は （出来事 の リスト） で 記録状態 は 数 で 記録状態文 は 文字列 の 組
+
+# The settings of a tracer: the service name, the URL the spans are POSTed to, how they are sent (「OTLP」, 「表示」, 「記憶」 or 「無」),
+# resource attributes and extra headers (name and value pairs), the batch size and the seconds between sends.
+計測設定 とは 業務名 は 文字列 で 送先 は 文字列 で 方式 は 文字列 で 資源属性 は （（文字列 の リスト） の リスト）
+    で 送出見出 は （（文字列 の リスト） の リスト） で 一括数 は 数 で 送出間隔 は 数 の 組
+
+# What the sending thread gets: a finished span, a tick of the timer, or the end.
+送出指示 とは 送記録 の 送出区間 か 刻番 の 送出刻 か 終番 の 送出終了
+
+# 送る係(OTLP のときのスレッド)が使うもの: 設定・区間の通路・止めたかどうかの箱
+送出係 とは 係設定 は 計測設定 で 係口 は （送出指示 の 通路） で 係止 は （真偽 の 箱） の 組
+
+# A tracer made by `計測器作成する` or `計測開始する`.
+計測器 とは 器設定 は 計測設定 で 送出口 は （送出指示 の 通路） で 記憶箱 は （（区間記録 の リスト） の 箱） で 止箱 は （真偽 の 箱） で 糸群 は （（数 の スレッド） の リスト） の 組
+
+# A running span, made by `区間実行する` and the others (or `区間開始する`).
+区間 とは 区計測器 は 計測器 で 区文脈 は 区間文脈 で 区親 は 文字列 で 区名 は 文字列 で 区種類 は 数 で 区開始 は 数 で 区中身 は （区間中身 の 箱） の 組
+
+# The kinds of span (SpanKind of OpenTelemetry).
+内部区間種類 とは 1
+# A span for answering a request (SpanKind SERVER).
+サーバー区間種類 とは 2
+# A span for sending a request (SpanKind CLIENT).
+クライアント区間種類 とは 3
+# A span for putting a message into a queue (SpanKind PRODUCER).
+生産者区間種類 とは 4
+# A span for taking a message out of a queue (SpanKind CONSUMER).
+消費者区間種類 とは 5
+
+# The version of this library, sent as telemetry.sdk.version.
+OTel版 とは 「0.1.0」
+
+# --- 属性の値 ---
+
+# Values that can be attribute values: strings, numbers, booleans and decimals of 「十進」 (sent as strings, keeping all digits).
+属性値可能 という 性質 とは
+  値 を 属性値にする
+
+文字列 は 属性値可能
+  s を 属性値にする とは 「stringValue」 と （s の JSON文字列） を 値物にする
+
+数 は 属性値可能
+  n を 属性値にする とは もし n = （n を 切捨する） ならば 「intValue」 と （（n を 切捨して 文字列化する） の JSON文字列） を 値物にする そうでなければ 「doubleValue」 と （n の JSON数） を 値物にする
+
+真偽 は 属性値可能
+  b を 属性値にする とは 「boolValue」 と （b の JSON真偽） を 値物にする
+
+十進 は 属性値可能
+  d を 属性値にする とは 「stringValue」 と （（d を 十進文字列にする） の JSON文字列） を 値物にする
+
+文字列 と JSON を 値物にする は JSON
+鍵 と v を 値物にする とは （（鍵 と v の JSON項目） だけ） の JSON物
+
+# An attribute from a key and a value (a string, a number, a boolean or a 十進).
+文字列 と 甲 を 属性にする は 属性
+鍵 と 値 を 属性にする とは 属性鍵 は 鍵 で 属性値 は （値 を 属性値にする） の 属性
+例えば （（「a」 と 1 を 属性にする） の 属性鍵） は 「a」 です
+
+# --- 時刻と番号 ---
+
+以下は外部の入出力動作です
+  数 を 計時確保する は 「malloc」 で 番地 を 返します
+  番地 を 計時解放する は 「free」 で 無 を 返します
+  整数 を 番地 で 計時読取する は 「clock_gettime」 で 整数 を 返します
+以上です
+
+# 小さい順(リトルエンディアン)のバイト列を数に
+バイト列 を 小端読取する は 数
+b を 小端読取する とは （b を 数列にして 逆順にする） を 0 から （a と x を 受け取って a * 256 + x を 返すこと） で 畳み込みする
+
+# The current time in nanoseconds since 1970-01-01 00:00:00 UTC (an action).
+現在ナノ秒取得する は 数 の 動作
+現在ナノ秒取得する とは 以下の手順です
+  p とは 16 を 計時確保した 結果
+  （0 を p で 計時読取する） を 「時計を読むの」 で 失敗確認する
+  秒 とは （p から 8 を バイト列取得した 結果） を 小端読取する
+  # tv_nsec は Windows では 4 バイト。10 億より小さいので、下の 4 バイトだけを読む
+  ナノ秒 とは （（（p を 番地数値にする） + 8 を 番地にする） から 4 を バイト列取得した 結果） を 小端読取する
+  p を 計時解放する
+  秒 * 1000000000 + ナノ秒 を 結果にする
+  以上です
+
+# n バイトの OS の乱数を16進で(追跡番号は 16 バイト、区間番号は 8 バイト)
+数 を 乱数十六進取得する は 文字列 の 動作
+n を 乱数十六進取得する とは （n を 乱数内の乱数バイト列取得する） の 結果 を ハッシュ内の十六進表記にする
+
+# --- W3C trace context(traceparent) ---
+
+# The traceparent value of a span context, like 「00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01」.
+区間文脈 を 追跡親文字列にする は 文字列
+c を 追跡親文字列にする とは 「00-」 + c の 追跡番号 + 「-」 + c の 区間番号 + 「-」 + （もし c の 標本 ならば 「01」 そうでなければ 「00」）
+例えば （（追跡番号 は 「4bf92f3577b34da6a3ce929d0e0e4736」 で 区間番号 は 「00f067aa0ba902b7」 で 標本 は 真 の 区間文脈） を 追跡親文字列にする） は 「00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01」 です
+
+# The span context in a traceparent value, or 無 when it cannot be read (wrong length, not lowercase hex, all zeros or version ff).
+文字列 を 追跡親読取する は 区間文脈 の 有無
+s を 追跡親読取する とは もし 正しい ならば （追跡番号 は 追 で 区間番号 は 番 で 標本 は 標 の 区間文脈） の 有 そうでなければ 無
+ただし 部 とは （s を 空白除去する） を 「-」 で 分割する
+ただし 版 とは 部 から 1 を 部分取得する
+ただし 追 とは 部 から 2 を 部分取得する
+ただし 番 とは 部 から 3 を 部分取得する
+ただし 旗 とは 部 から 4 を 部分取得する
+ただし 長さ良 とは 部 の 長さ = 4 または （部 の 長さ > 4 かつ 版 ≠ 「00」）
+ただし 正しい とは 長さ良 かつ 桁良 かつ 版 ≠ 「ff」 かつ 追 ≠ （「0」 を 32 で 反復する） かつ 番 ≠ （「0」 を 16 で 反復する）
+ただし 桁良 とは （版 が 2 で 十六進桁である） かつ （追 が 32 で 十六進桁である） かつ （番 が 16 で 十六進桁である） かつ （旗 が 2 で 十六進桁である）
+ただし 標 とは 「13579bdf」 が （旗 から 2 を 番目取得する） を 含有である
+例えば （「00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01」 を 追跡親読取する） は （追跡番号 は 「4bf92f3577b34da6a3ce929d0e0e4736」 で 区間番号 は 「00f067aa0ba902b7」 で 標本 は 真 の 区間文脈） の 有 です
+例えば （「00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00」 を 追跡親読取する） は （追跡番号 は 「4bf92f3577b34da6a3ce929d0e0e4736」 で 区間番号 は 「00f067aa0ba902b7」 で 標本 は 偽 の 区間文脈） の 有 です
+例えば （「00-00000000000000000000000000000000-00f067aa0ba902b7-01」 を 追跡親読取する） は 無 です
+例えば （「00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01」 を 追跡親読取する） は 無 です
+例えば （「」 を 追跡親読取する） は 無 です
+
+文字列 の リスト から 数 を 部分取得する は 文字列
+xs から n を 部分取得する とは もし xs の 長さ < n ならば 「」 そうでなければ xs から n を 番目取得する
+
+# n 文字の小文字の16進か
+文字列 が 数 で 十六進桁である は 真偽
+s が n で 十六進桁である とは s の 長さ = n かつ （（1 から n を 範囲にする） を 真 から （s で 十六進字確認すること） で 畳み込みする）
+
+真偽 と 数 を 文字列 で 十六進字確認する は 真偽
+a と i を s で 十六進字確認する とは a かつ （「0123456789abcdef」 が （s から i を 番目取得する） を 含有である）
+
+# The span context of a span.
+区間 を 区間文脈にする は 区間文脈
+区 を 区間文脈にする とは 区 の 区文脈
+
+# The traceparent value of a span, for the header of a request sent from inside it.
+区間 を 追跡親見出しにする は 文字列
+区 を 追跡親見出しにする とは 区 の 区文脈 を 追跡親文字列にする
+
+# --- 設定 ---
+
+# The default settings for the service 名: send to http://localhost:4318/v1/traces with OTLP, 512 spans or every 5 seconds.
+文字列 を 計測設定にする は 計測設定
+名 を 計測設定にする とは 業務名 は 名 で 送先 は 「http://localhost:4318/v1/traces」 で 方式 は 「OTLP」 で 資源属性 は 空 で 送出見出 は 空 で 一括数 は 512 で 送出間隔 は 5 の 計測設定
+
+# The settings with the URL the spans are POSTed to (the whole URL, like 「http://collector:4318/v1/traces」).
+計測設定 に 文字列 を 送先設定する は 計測設定
+設定 に url を 送先設定する とは 送先 は url の 設定
+
+# The settings with how spans are sent: 「OTLP」 (to the collector), 「表示」 (print one OTLP JSON line per span), 「記憶」 (keep them for `記録済区間取得する`, for tests) or 「無」 (nothing).
+計測設定 に 文字列 を 送出方式設定する は 計測設定
+設定 に 方 を 送出方式設定する とは 方式 は 方 の 設定
+
+# The settings with one more resource attribute (like 「deployment.environment.name」 and 「本番」).
+計測設定 に 文字列 と 文字列 を 資源属性追加する は 計測設定
+設定 に 鍵 と 値 を 資源属性追加する とは 資源属性 は （（鍵 と 値） を （設定 の 資源属性 から （p を 受け取って p の 先頭 ≠ 鍵 を 返すこと） で 選別する） に 追加する） の 設定
+
+# The settings with one more header sent to the collector (like 「Authorization」 and 「Bearer …」).
+計測設定 に 文字列 と 文字列 を 送出見出追加する は 計測設定
+設定 に 鍵 と 値 を 送出見出追加する とは 送出見出 は （（鍵 と 値） を 設定 の 送出見出 に 追加する） の 設定
+
+# The settings with the number of spans sent at once (also sent when it is reached).
+計測設定 に 数 を 一括数設定する は 計測設定
+設定 に n を 一括数設定する とは 一括数 は n の 設定
+
+# The settings with the seconds between sends.
+計測設定 に 数 を 送出間隔設定する は 計測設定
+設定 に n を 送出間隔設定する とは 送出間隔 は n の 設定
+
+# The names of the environment variables read by `環境適用する`.
+OTel環境変数名 とは 「OTEL_SERVICE_NAME」 と 「OTEL_RESOURCE_ATTRIBUTES」 と 「OTEL_EXPORTER_OTLP_ENDPOINT」 と 「OTEL_EXPORTER_OTLP_TRACES_ENDPOINT」 と 「OTEL_EXPORTER_OTLP_HEADERS」 と 「OTEL_EXPORTER_OTLP_TRACES_HEADERS」 と 「OTEL_TRACES_EXPORTER」 と 「OTEL_SDK_DISABLED」 と 「OTEL_BSP_MAX_EXPORT_BATCH_SIZE」 と 「OTEL_BSP_SCHEDULE_DELAY」
+
+# The settings changed by the environment variables (read now; an action). Variables that are not set change nothing.
+計測設定 を 環境適用する は 計測設定 の 動作
+設定 を 環境適用する とは 以下の手順です
+  値群 とは （OTel環境変数名 の それぞれ を 環境内の環境変数取得する） を 実行した 結果
+  （設定 に （OTel環境変数名 と 値群 を 対にする） を 環境反映する） を 結果にする
+  以上です
+
+（文字列 の リスト） と （文字列 の リスト） を 対にする は （文字列 の リスト） の リスト
+空 と ys を 対にする とは 空
+xs と 空 を 対にする とは 空
+（先頭 は x で 残り は 他） と （先頭 は y で 残り は 他2） を 対にする とは （x と y） を （他 と 他2 を 対にする） に 挿入する
+
+# The settings changed by environment variables given as name and value pairs (a pure version of `環境適用する`).
+# OTEL_SERVICE_NAME wins over service.name in OTEL_RESOURCE_ATTRIBUTES, and both win over the name in the program.
+# OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is used as it is; OTEL_EXPORTER_OTLP_ENDPOINT gets 「/v1/traces」 added.
+# OTEL_TRACES_EXPORTER is otlp, console (表示) or none; OTEL_SDK_DISABLED=true sends nothing. OTEL_BSP_SCHEDULE_DELAY is in milliseconds.
+計測設定 に （文字列 の リスト） の リスト を 環境反映する は 計測設定
+設定 に 環境 を 環境反映する とは 業務名 は 名 で 送先 は 先 で 方式 は 方 で 資源属性 は 資源 で 送出見出 は 設定 の 送出見出 + 見出し群 で 一括数 は 一括 で 送出間隔 は 間隔 の 設定
+ただし 資源組 とは （環境 から 「OTEL_RESOURCE_ATTRIBUTES」 を 鍵値取得する） を 鍵値一覧にする
+ただし 資源名 とは 資源組 から 「service.name」 を 鍵値取得する
+ただし 名 とは もし （環境 から 「OTEL_SERVICE_NAME」 を 鍵値取得する） ≠ 「」 ならば 環境 から 「OTEL_SERVICE_NAME」 を 鍵値取得する そうでなければ もし 資源名 ≠ 「」 ならば 資源名 そうでなければ 設定 の 業務名
+ただし 資源 とは 資源組 を 設定 の 資源属性 から （a と p を 受け取って （p の 先頭） と （p の 最後） を a に 資源対追加する を 返すこと） で 畳み込みする
+ただし 基 とは 環境 から 「OTEL_EXPORTER_OTLP_ENDPOINT」 を 鍵値取得する
+ただし 専 とは 環境 から 「OTEL_EXPORTER_OTLP_TRACES_ENDPOINT」 を 鍵値取得する
+ただし 先 とは もし 専 ≠ 「」 ならば 専 そうでなければ もし 基 ≠ 「」 ならば （基 を 末尾斜線除去する） + 「/v1/traces」 そうでなければ 設定 の 送先
+ただし 見出し群 とは （（環境 から 「OTEL_EXPORTER_OTLP_HEADERS」 を 鍵値取得する） を 鍵値一覧にする） + （（環境 から 「OTEL_EXPORTER_OTLP_TRACES_HEADERS」 を 鍵値取得する） を 鍵値一覧にする）
+ただし 出口 とは （環境 から 「OTEL_TRACES_EXPORTER」 を 鍵値取得する） を 小文字にする
+ただし 止 とは （（環境 から 「OTEL_SDK_DISABLED」 を 鍵値取得する） を 空白除去して 小文字にする） = 「true」
+ただし 方 とは もし 止 または 出口 = 「none」 ならば 「無」 そうでなければ もし 出口 = 「console」 ならば 「表示」 そうでなければ もし 出口 = 「otlp」 ならば 「OTLP」 そうでなければ 設定 の 方式
+ただし 一括 とは （環境 から 「OTEL_BSP_MAX_EXPORT_BATCH_SIZE」 を 鍵値取得する） を 設定 の 一括数 で 正数読取する
+ただし 間隔 とは もし （環境 から 「OTEL_BSP_SCHEDULE_DELAY」 を 鍵値取得する） = 「」 ならば 設定 の 送出間隔 そうでなければ （（環境 から 「OTEL_BSP_SCHEDULE_DELAY」 を 鍵値取得する） を 0 で 正数読取する） / 1000
+例えば （（（「a」 を 計測設定にする） に （（「OTEL_SERVICE_NAME」 と 「b」） だけ） を 環境反映する） の 業務名） は 「b」 です
+
+# 対の並びから 鍵 の値を(なければ「」)
+（文字列 の リスト） の リスト から 文字列 を 鍵値取得する は 文字列
+空 から 鍵 を 鍵値取得する とは 「」
+（先頭 は p で 残り は 他） から 鍵 を 鍵値取得する とは もし p の 先頭 = 鍵 ならば p の 最後 そうでなければ 他 から 鍵 を 鍵値取得する
+
+（文字列 の リスト） の リスト に 文字列 と 文字列 を 資源対追加する は （文字列 の リスト） の リスト
+資源 に 鍵 と 値 を 資源対追加する とは （鍵 と 値） を （資源 から （p を 受け取って p の 先頭 ≠ 鍵 を 返すこと） で 選別する） に 追加する
+
+# 「a=1,b=2」 を名前と値の対の並びに(空の部分と = のない部分は読まない。値の %XX は戻す)
+文字列 を 鍵値一覧にする は （文字列 の リスト） の リスト
+s を 鍵値一覧にする とは （（s を 「,」 で 分割する） の それぞれ を 鍵値読取する） から （p を 受け取って p の 先頭 ≠ 「」 を 返すこと） で 選別する
+例えば （「a=1, b = x=y ,,c」 を 鍵値一覧にする） は （（「a」 と 「1」） と （「b」 と 「x=y」）） です
+
+文字列 を 鍵値読取する は 文字列 の リスト
+s を 鍵値読取する とは もし 部 の 長さ < 2 ならば 「」 と 「」 そうでなければ （部 の 先頭 を 空白除去する） と （（部 の 残り を 「=」 で 結合する） を 空白除去して 百分率戻する）
+ただし 部 とは s を 「=」 で 分割する
+
+# %XX を戻す(読めない % はそのまま)
+文字列 を 百分率戻する は 文字列
+s を 百分率戻する とは もし s が 「%」 を 含有である ならば （（s を バイト列にして 数列にして 百分率数戻する） を バイト列組立して 文字列にする） そうでなければ s
+
+数 の リスト を 百分率数戻する は 数 の リスト
+空 を 百分率数戻する とは 空
+（先頭 は 37 で 残り は 他） を 百分率数戻する とは
+  もし 上 >= 0 かつ 下 >= 0 ならば （上 * 16 + 下） を （（他 の 残り） の 残り を 百分率数戻する） に 挿入する
+  そうでなければ 37 を （他 を 百分率数戻する） に 挿入する
+ただし 上 とは もし 他 = 空 ならば -1 そうでなければ 他 の 先頭 を 十六進字値にする
+ただし 下 とは もし 他 = 空 または 他 の 残り = 空 ならば -1 そうでなければ （他 の 残り） の 先頭 を 十六進字値にする
+（先頭 は c で 残り は 他） を 百分率数戻する とは c を （他 を 百分率数戻する） に 挿入する
+
+# 0-9・a-f・A-F の字番を値に(ほかは -1)
+数 を 十六進字値にする は 数
+c を 十六進字値にする とは もし c >= 48 かつ c <= 57 ならば c - 48 そうでなければ もし c >= 97 かつ c <= 102 ならば c - 87 そうでなければ もし c >= 65 かつ c <= 70 ならば c - 55 そうでなければ -1
+
+文字列 を 末尾斜線除去する は 文字列
+s を 末尾斜線除去する とは もし s が 「/」 で 末尾一致である ならば （（（s を 逆順にする） から 1 を 先頭削除する） を 逆順にして 末尾斜線除去する） そうでなければ s
+
+# 正の整数の文字列を数に(読めなければ 既定)
+文字列 を 数 で 正数読取する は 数
+s を 既定 で 正数読取する とは もし r が v の 成功 かつ v > 0 ならば v そうでなければ 既定
+ただし r とは （s を 空白除去する） を 数値確認する
+
+# --- 計測器 ---
+
+# Starts a tracer with the settings (an action). With 「OTLP」 it starts a thread that sends the spans, and a timer thread.
+計測設定 を 計測開始する は 計測器 の 動作
+設定 を 計測開始する とは 以下の手順です
+  口 とは 4096 で 通路作成した 結果
+  記憶 とは 空 で 箱作成した 結果
+  止 とは 偽 で 箱作成した 結果
+  群 とは （係設定 は 設定 で 係口 は 口 で 係止 は 止 の 送出係） を 送出係開始した 結果
+  （器設定 は 設定 で 送出口 は 口 で 記憶箱 は 記憶 で 止箱 は 止 で 糸群 は 群 の 計測器） を 結果にする
+  以上です
+
+送出係 を 送出係開始する は （（数 の スレッド） の リスト） の 動作
+係 を 送出係開始する とは
+  もし 係 の 係設定 の 方式 = 「OTLP」 ならば 係 を 送出係起動する そうでなければ 空 を 結果にする
+
+送出係 を 送出係起動する は （（数 の スレッド） の リスト） の 動作
+係 を 送出係起動する とは 以下の手順です
+  送 とは （係 を 空 で 送出係する） を 並行開始した 結果
+  刻 とは （係 を 刻係する） を 並行開始した 結果
+  （送 と 刻） を 結果にする
+  以上です
+
+# Starts a tracer for the service 名 with the default settings changed by the environment variables (an action).
+文字列 を 計測器作成する は 計測器 の 動作
+名 を 計測器作成する とは （名 を 計測設定にする） を 環境適用してから 計測開始する
+
+# Sends the spans left, stops the threads and waits for them (an action; gives 0). Spans ended after this are not sent.
+計測器 を 計測終了する は 数 の 動作
+計 を 計測終了する とは 以下の手順です
+  真 を 計 の 止箱 へ 箱書込する
+  もし 計 の 糸群 = 空 ならば 0 を 結果にする そうでなければ 計 を 送出係停止する
+  以上です
+
+計測器 を 送出係停止する は 数 の 動作
+計 を 送出係停止する とは 以下の手順です
+  （0 の 送出終了） を 計 の 送出口 へ 通路送信する
+  （計 の 糸群） の 先頭 を 合流する
+  0 を 結果にする
+  以上です
+
+# The spans ended so far with 「記憶」, in the order they ended (an action, for tests).
+計測器 を 記録済区間取得する は （区間記録 の リスト） の 動作
+計 を 記録済区間取得する とは 計 の 記憶箱 を 箱読取する
+
+# Forgets the spans kept with 「記憶」 (an action).
+計測器 を 記録消去する は （区間記録 の リスト） の 動作
+計 を 記録消去する とは 空 を 計 の 記憶箱 へ 箱書込する
+
+# 送出間隔ごとに刻を送る(止まったら終わる。1 秒ごとに止を見る)
+送出係 を 刻係する は 数 の 動作
+係 を 刻係する とは 係 を 0 で 刻待機する
+
+送出係 を 数 で 刻待機する は 数 の 動作
+係 を 待 で 刻待機する とは 以下の手順です
+  （もし 間隔 - 待 < 1 ならば 間隔 - 待 そうでなければ 1） を 時間内の待機する
+  終 とは 係 の 係止 を 箱読取した 結果
+  もし 終 ならば 0 を 結果にする そうでなければ 係 を 待 で 刻送出する
+  以上です
+ただし 間隔 とは 係 の 係設定 の 送出間隔
+
+送出係 を 数 で 刻送出する は 数 の 動作
+係 を 待 で 刻送出する とは
+  もし 待 + 1 >= 係 の 係設定 の 送出間隔 ならば 係 を 刻発信する そうでなければ 係 を 待 + 1 で 刻待機する
+
+# 刻を送って、また待つ(もし の枝の中に手順を書かず、関数に分ける)
+送出係 を 刻発信する は 数 の 動作
+係 を 刻発信する とは 以下の手順です
+  （0 の 送出刻） を 係 の 係口 へ 通路送信する
+  係 を 0 で 刻待機する
+  以上です
+
+# 送る係: 区間をためて、一括数に達したら・刻が来たら・終わりのときに送る
+送出係 を （区間記録 の リスト） で 送出係する は 数 の 動作
+係 を 溜 で 送出係する とは 以下の手順です
+  指示 とは 係 の 係口 から 通路受信した 結果
+  指示 を 係 に 溜 で 送出指示処理する
+  以上です
+
+送出指示 を 送出係 に （区間記録 の リスト） で 送出指示処理する は 数 の 動作
+（r の 送出区間） を 係 に 溜 で 送出指示処理する とは
+  もし 溜 の 長さ + 1 >= 係 の 係設定 の 一括数 ならば 係 を （r を 溜 に 挿入する） で 一括送出続行する
+  そうでなければ 係 を （r を 溜 に 挿入する） で 送出係する
+（k の 送出刻） を 係 に 溜 で 送出指示処理する とは
+  もし 溜 = 空 ならば 係 を 空 で 送出係する そうでなければ 係 を 溜 で 一括送出続行する
+（k の 送出終了） を 係 に 溜 で 送出指示処理する とは
+  もし 溜 = 空 ならば 0 を 結果にする そうでなければ 係 の 係設定 で （溜 を 逆順にする） を 送出する
+
+# ためた区間(新しい順)を送って、また受ける
+送出係 を （区間記録 の リスト） で 一括送出続行する は 数 の 動作
+係 を 溜 で 一括送出続行する とは 以下の手順です
+  係 の 係設定 で （溜 を 逆順にする） を 送出する
+  係 を 空 で 送出係する
+  以上です
+
+# Sends the spans to the collector with OTLP/HTTP JSON (an action). A failure is written to standard error and the spans are dropped.
+計測設定 で （区間記録 の リスト） を 送出する は 数 の 動作
+設定 で 群 を 送出する とは 以下の手順です
+  r とは （設定 で 群 を 送出要求にして クライアント内の送付する） を 試行した 結果
+  もし r が
+    v の 成功 ならば 0 を 結果にする
+    e の 失敗 ならば 「OTel: 」 + （群 の 長さ を 文字列化する） + 「 個の区間を 」 + 設定 の 送先 + 「 に送れませんでした(」 + e + 「)」 を 環境内のエラー出力する
+  以上です
+
+# The HTTP request that sends the spans (POST of the OTLP JSON, with the extra headers).
+計測設定 で （区間記録 の リスト） を 送出要求にする は クライアント内の要求
+設定 で 群 を 送出要求にする とは 設定 の 送出見出 を 基 から 要求見出付加すること で 畳み込みする
+ただし 本文 とは （設定 で 群 を 送出JSONにする） を JSON文字列にする
+ただし 素 とは 「POST」 で 設定 の 送先 を クライアント内の要求にする
+ただし 型付 とは 素 に 「Content-Type」 と 「application/json」 を クライアント内の見出し追加する
+ただし 基 とは （（型付 に 本文 を クライアント内の本文設定する） に 10 を クライアント内の接続期限設定する） に 10 を クライアント内の待機時間設定する
+
+クライアント内の要求 と （文字列 の リスト） を 要求見出付加する は クライアント内の要求
+q と p を 要求見出付加する とは q に （p の 先頭） と （p の 最後） を クライアント内の見出し追加する
+
+# --- 区間 ---
+
+# 親(あれば)の追跡を続けた、新しい区間の文脈
+区間文脈 の 有無 から 文字列 と 文字列 で 子文脈にする は 区間文脈
+（p の 有） から 追 と 番 で 子文脈にする とは 区間番号 は 番 の p
+無 から 追 と 番 で 子文脈にする とは 追跡番号 は 追 で 区間番号 は 番 で 標本 は 真 の 区間文脈
+
+区間文脈 の 有無 を 親番号にする は 文字列
+（p の 有） を 親番号にする とは p の 区間番号
+無 を 親番号にする とは 「」
+
+# Starts a span (an action): its name, its kind (like `サーバー区間種類`) and the parent span context (無 for a new trace).
+# End it with `区間終了する`, or run an action in it with `区間完遂する`.
+計測器 から 文字列 を 数 で 区間文脈 の 有無 に 区間開始する は 区間 の 動作
+計 から 名 を 種類 で 親 に 区間開始する とは 以下の手順です
+  追 とは 16 を 乱数十六進取得した 結果
+  番 とは 8 を 乱数十六進取得した 結果
+  今 とは 現在ナノ秒取得した 結果
+  身 とは （属性群 は 空 で 出来事群 は 空 で 状態 は 0 で 状態文 は 「」 の 区間中身） で 箱作成した 結果
+  （区計測器 は 計 で 区文脈 は （親 から 追 と 番 で 子文脈にする） で 区親 は （親 を 親番号にする） で 区名 は 名 で 区種類 は 種類 で 区開始 は 今 で 区中身 は 身 の 区間） を 結果にする
+  以上です
+
+# Ends the span and gives it to the tracer (an action). A span of a trace that is not sampled is dropped.
+区間 を 区間終了する は 数 の 動作
+区 を 区間終了する とは 以下の手順です
+  今 とは 現在ナノ秒取得した 結果
+  身 とは 区 の 区中身 を 箱読取した 結果
+  r とは 区 を 身 で 今 に 区間記録にする
+  もし r の 記録文脈 の 標本 ならば 区 の 区計測器 で r を 記録処理する そうでなければ 0 を 結果にする
+  以上です
+
+区間 を 区間中身 で 数 に 区間記録にする は 区間記録
+区 を 身 で 今 に 区間記録にする とは 記録文脈 は 区 の 区文脈 で 記録親 は 区 の 区親 で 記録名 は 区 の 区名 で 記録種類 は 区 の 区種類 で 記録開始 は 区 の 区開始 で 記録終了 は 今
+    で 記録属性 は 身 の 属性群 で 記録出来事 は 身 の 出来事群 で 記録状態 は 身 の 状態 で 記録状態文 は 身 の 状態文 の 区間記録
+
+計測器 で 区間記録 を 記録処理する は 数 の 動作
+計 で r を 記録処理する とは 計 の 器設定 の 方式 で 計 に r を 方式別処理する
+
+文字列 で 計測器 に 区間記録 を 方式別処理する は 数 の 動作
+「OTLP」 で 計 に r を 方式別処理する とは 以下の手順です
+  止 とは 計 の 止箱 を 箱読取した 結果
+  もし 止 ならば 0 を 結果にする そうでなければ 計 に r を 送出口送信する
+  以上です
+「表示」 で 計 に r を 方式別処理する とは 以下の手順です
+  # 続表示する はすぐに出す(サーバーのスレッドの表示が溜まらないように)
+  （（（計 の 器設定） で （r だけ） を 送出JSONにして JSON文字列にする） + 改行） を 続表示する
+  0 を 結果にする
+  以上です
+「記憶」 で 計 に r を 方式別処理する とは 以下の手順です
+  計 の 記憶箱 を （xs を 受け取って r を xs に 追加する を 返すこと） で 箱更新する
+  0 を 結果にする
+  以上です
+方 で 計 に r を 方式別処理する とは 0 を 結果にする
+
+計測器 に 区間記録 を 送出口送信する は 数 の 動作
+計 に r を 送出口送信する とは 以下の手順です
+  （r の 送出区間） を 計 の 送出口 へ 通路送信する
+  0 を 結果にする
+  以上です
+
+# Sets an attribute of the span (an action). The value is a string, a number, a boolean or a 十進; a key set again is replaced.
+区間 に 文字列 と 甲 を 属性設定する は 数 の 動作
+区 に 鍵 と 値 を 属性設定する とは 区 に （鍵 と 値 を 属性にする） を 属性追加する
+
+# Sets an attribute made by `属性にする` (an action).
+区間 に 属性 を 属性追加する は 数 の 動作
+区 に a を 属性追加する とは 区 を （身 を 受け取って 属性群 は （a を （身 の 属性群 から 別鍵であること で 選別する） に 追加する） の 身 を 返すこと） で 中身更新する
+ただし b が 別鍵である とは b の 属性鍵 ≠ a の 属性鍵
+
+# Sets attributes made by `属性にする` (an action).
+区間 に 属性 の リスト を 属性群設定する は 数 の 動作
+区 に 群 を 属性群設定する とは 以下の手順です
+  （群 の それぞれ を 区 に 属性追加する） を 実行する
+  0 を 結果にする
+  以上です
+
+# Adds an event with the name to the span, at the current time (an action).
+区間 に 文字列 を 出来事追加する は 数 の 動作
+区 に 名 を 出来事追加する とは 区 に 名 を 空 で 属性付出来事追加する
+
+# Adds an event with the name and attributes (made by `属性にする`) to the span (an action).
+区間 に 文字列 を 属性 の リスト で 属性付出来事追加する は 数 の 動作
+区 に 名 を 属性群 で 属性付出来事追加する とは 以下の手順です
+  今 とは 現在ナノ秒取得した 結果
+  区 を （身 を 受け取って 出来事群 は （（出来事名 は 名 で 出来事時刻 は 今 で 出来事属性 は 属性群 の 出来事） を 身 の 出来事群 に 追加する） の 身 を 返すこと） で 中身更新する
+  以上です
+
+# Sets the status of the span to ERROR with the message (an action).
+区間 に 文字列 を 誤り設定する は 数 の 動作
+区 に 文 を 誤り設定する とは 区 を （身 を 受け取って 状態 は 2 で 状態文 は 文 の 身 を 返すこと） で 中身更新する
+
+# Sets the status of the span to OK (an action). Usually the status is left unset; set OK only when you are sure.
+区間 を 成功設定する は 数 の 動作
+区 を 成功設定する とは 区 を （身 を 受け取って 状態 は 1 で 状態文 は 「」 の 身 を 返すこと） で 中身更新する
+
+# Records a runtime error on the span: an 「exception」 event with exception.message, and the status ERROR (an action).
+区間 に 文字列 を 例外記録する は 数 の 動作
+区 に e を 例外記録する とは 以下の手順です
+  区 に 「exception」 を （（「exception.message」 と e を 属性にする） だけ） で 属性付出来事追加する
+  区 に e を 誤り設定する
+  以上です
+
+区間 を （区間中身 を 受け取って 区間中身 を 返すこと） で 中身更新する は 数 の 動作
+区 を f で 中身更新する とは 以下の手順です
+  区 の 区中身 を f で 箱更新する
+  0 を 結果にする
+  以上です
+
+# --- 区間の中で動作を行う ---
+
+# Runs the action that f gives for the span 区 (started with `区間開始する`), then ends the span; gives the result of the action.
+# A runtime error is recorded on the span and raised again.
+区間 を （区間 を 受け取って 甲 の 動作 を 返すこと） で 区間完遂する は 甲 の 動作
+区 を f で 区間完遂する とは 以下の手順です
+  r とは （f を 区 に 適用する） を 試行した 結果
+  区 を r で 区間締結する
+  以上です
+
+区間 を （甲 と 文字列） の 成否 で 区間締結する は 甲 の 動作
+区 を （v の 成功） で 区間締結する とは 以下の手順です
+  区 を 区間終了する
+  v を 結果にする
+  以上です
+区 を （e の 失敗） で 区間締結する とは 以下の手順です
+  区 に e を 例外記録する
+  区 を 区間終了する
+  e を 失敗する
+  以上です
+
+# Runs the action that f gives for a new span that starts a new trace (kind INTERNAL), then ends it.
+計測器 から 文字列 を （区間 を 受け取って 甲 の 動作 を 返すこと） で 区間実行する は 甲 の 動作
+計 から 名 を f で 区間実行する とは 以下の手順です
+  区 とは 計 から 名 を 内部区間種類 で 無 に 区間開始した 結果
+  区 を f で 区間完遂する
+  以上です
+
+# Runs the action that f gives for a child span of 区 (kind INTERNAL), then ends it.
+区間 から 文字列 を （区間 を 受け取って 甲 の 動作 を 返すこと） で 子区間実行する は 甲 の 動作
+区 から 名 を f で 子区間実行する とは 以下の手順です
+  子 とは 区 の 区計測器 から 名 を 内部区間種類 で （区 の 区文脈 の 有） に 区間開始した 結果
+  子 を f で 区間完遂する
+  以上です
+
+# Runs the action that f gives for a child of a span in another program (its context, read from a traceparent header with `追跡親読取する`).
+計測器 から 文字列 を 区間文脈 の 有無 に （区間 を 受け取って 甲 の 動作 を 返すこと） で 継続区間実行する は 甲 の 動作
+計 から 名 を 親 に f で 継続区間実行する とは 以下の手順です
+  区 とは 計 から 名 を 内部区間種類 で 親 に 区間開始した 結果
+  区 を f で 区間完遂する
+  以上です
+
+# --- OTLP の JSON ---
+
+# The OTLP JSON (ExportTraceServiceRequest) of the spans, with the resource of the settings.
+計測設定 で （区間記録 の リスト） を 送出JSONにする は JSON
+設定 で 群 を 送出JSONにする とは 「resourceSpans」 と （（資源区間 だけ） の JSON配列） を 一項目物にする
+ただし 資源 とは 「attributes」 と （（設定 を 資源属性群にする） を 属性JSON群にする） を 一項目物にする
+ただし 範囲 とは （「name」 と （「github.com/suru-lang/otel」 の JSON文字列） の JSON項目） と （「version」 と （OTel版 の JSON文字列） の JSON項目）
+ただし 範囲区間 とは （（「scope」 と （範囲 の JSON物） の JSON項目） と （「spans」 と （（群 の それぞれ を 区間JSONにする） の JSON配列） の JSON項目）） の JSON物
+ただし 資源区間 とは （（「resource」 と 資源 の JSON項目） と （「scopeSpans」 と （（範囲区間 だけ） の JSON配列） の JSON項目）） の JSON物
+
+文字列 と JSON を 一項目物にする は JSON
+鍵 と v を 一項目物にする とは （（鍵 と v の JSON項目） だけ） の JSON物
+
+# The resource attributes of the settings: service.name, telemetry.sdk.* and the ones added.
+計測設定 を 資源属性群にする は 属性 の リスト
+設定 を 資源属性群にする とは 基本 + 追加
+ただし 基本 とは （「service.name」 と （設定 の 業務名） を 属性にする） と （「telemetry.sdk.name」 と 「suru-otel」 を 属性にする） と （「telemetry.sdk.language」 と 「suru」 を 属性にする） と （「telemetry.sdk.version」 と OTel版 を 属性にする）
+ただし 追加 とは （設定 の 資源属性 から （p を 受け取って p の 先頭 ≠ 「service.name」 を 返すこと） で 選別する） の それぞれ を 対属性にする
+
+文字列 の リスト を 対属性にする は 属性
+p を 対属性にする とは （p の 先頭） と （p の 最後） を 属性にする
+
+属性 の リスト を 属性JSON群にする は JSON
+属性群 を 属性JSON群にする とは （属性群 の それぞれ を 属性JSONにする） の JSON配列
+
+属性 を 属性JSONにする は JSON
+a を 属性JSONにする とは （（「key」 と （a の 属性鍵 の JSON文字列） の JSON項目） と （「value」 と （a の 属性値） の JSON項目）） の JSON物
+
+# One span in OTLP JSON. IDs are hex strings and times are strings of nanoseconds, as OTLP JSON asks.
+区間記録 を 区間JSONにする は JSON
+r を 区間JSONにする とは （頭 + 親 + 体） の JSON物
+ただし 頭 とは （「traceId」 と （r の 記録文脈 の 追跡番号 の JSON文字列） の JSON項目） と （「spanId」 と （r の 記録文脈 の 区間番号 の JSON文字列） の JSON項目）
+ただし 親 とは もし r の 記録親 = 「」 ならば 空 そうでなければ （「parentSpanId」 と （r の 記録親 の JSON文字列） の JSON項目） だけ
+ただし 状態部 とは （「code」 と （r の 記録状態 の JSON数） の JSON項目） を 状態文部 に 挿入する
+ただし 状態文部 とは もし r の 記録状態文 = 「」 ならば 空 そうでなければ （「message」 と （r の 記録状態文 の JSON文字列） の JSON項目） だけ
+ただし 体 とは （「name」 と （r の 記録名 の JSON文字列） の JSON項目） と （「kind」 と （r の 記録種類 の JSON数） の JSON項目）
+    と （「startTimeUnixNano」 と （（r の 記録開始 を 文字列化する） の JSON文字列） の JSON項目） と （「endTimeUnixNano」 と （（r の 記録終了 を 文字列化する） の JSON文字列） の JSON項目）
+    と （「attributes」 と （r の 記録属性 を 属性JSON群にする） の JSON項目）
+    と （「events」 と （（r の 記録出来事 の それぞれ を 出来事JSONにする） の JSON配列） の JSON項目） と （「status」 と （状態部 の JSON物） の JSON項目）
+
+出来事 を 出来事JSONにする は JSON
+e を 出来事JSONにする とは （（「timeUnixNano」 と （（e の 出来事時刻 を 文字列化する） の JSON文字列） の JSON項目）
+    と （「name」 と （e の 出来事名 の JSON文字列） の JSON項目） と （「attributes」 と （e の 出来事属性 を 属性JSON群にする） の JSON項目）） の JSON物
+
+# --- このファイルの中だけで使うもの ---
+
+値物にする と 計時確保する と 計時解放する と 計時読取する と 小端読取する と 乱数十六進取得する と 部分取得する と 十六進桁である と 十六進字確認する と 対にする と
+  鍵値取得する と 資源対追加する と 鍵値読取する と 百分率戻する と 百分率数戻する と 十六進字値にする と 末尾斜線除去する と 正数読取する と 要求見出付加する と
+  送出係開始する と 送出係起動する と 送出係停止する と
+  刻係する と 刻待機する と 刻送出する と 送出係する と 刻発信する と 一括送出続行する と
+  送出指示処理する と 子文脈にする と 親番号にする と 区間記録にする と 記録処理する と 方式別処理する と 送出口送信する と
+  中身更新する と 区間締結する と 一項目物にする と 対属性にする と 属性JSON群にする と 属性JSONにする と 出来事JSONにする は 非公開とする
